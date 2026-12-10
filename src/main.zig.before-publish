@@ -1,0 +1,325 @@
+const std = @import("std");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.arena.allocator();
+    var it = init.minimal.args.iterate();
+    _ = it.next();
+
+    const cmd = it.next() orelse {
+        usage(init.io);
+        return;
+    };
+
+    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help")) {
+        usage(init.io);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "providers")) {
+        out(init.io, "GitHub REST API + uploads.github.com\n");
+        return;
+    }
+
+    const token = try loadToken(
+        alloc,
+        init.io,
+        init.environ_map.get("GITHUB_TOKEN"),
+        init.environ_map.get("HOME"),
+    );
+
+    if (std.mem.eql(u8, cmd, "auth")) {
+        try authenticate(alloc, init.io, token);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "repo")) {
+        const sub = it.next() orelse {
+            err(init.io, "Usage: github-release repo create NAME [--private]\n");
+            return error.InvalidArguments;
+        };
+        if (!std.mem.eql(u8, sub, "create")) {
+            err(init.io, "Only `repo create` is supported.\n");
+            return error.InvalidArguments;
+        }
+        const name = it.next() orelse {
+            err(init.io, "Repository name is required.\n");
+            return error.InvalidArguments;
+        };
+        var private = false;
+        while (it.next()) |arg| {
+            if (std.mem.eql(u8, arg, "--private")) private = true;
+        }
+        try createRepo(alloc, init.io, token, name, private);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "release")) {
+        const sub = it.next() orelse {
+            err(init.io, "Usage: github-release release create OWNER/REPO TAG FILE [--name TITLE]\n");
+            return error.InvalidArguments;
+        };
+        if (std.mem.eql(u8, sub, "create")) {
+            const repo = it.next() orelse return error.InvalidArguments;
+            const tag = it.next() orelse return error.InvalidArguments;
+            const file = it.next() orelse return error.InvalidArguments;
+            var title: []const u8 = tag;
+            while (it.next()) |arg| {
+                if (std.mem.eql(u8, arg, "--name")) {
+                    title = it.next() orelse return error.InvalidArguments;
+                }
+            }
+            try createRelease(alloc, init.io, token, repo, tag, title, file);
+            return;
+        } else if (std.mem.eql(u8, sub, "list")) {
+            const repo = it.next() orelse return error.InvalidArguments;
+            try listReleases(alloc, init.io, token, repo);
+            return;
+        } else if (std.mem.eql(u8, sub, "delete")) {
+            const repo = it.next() orelse return error.InvalidArguments;
+            const tag = it.next() orelse return error.InvalidArguments;
+            try deleteRelease(alloc, init.io, token, repo, tag);
+            return;
+        }
+    }
+
+    if (std.mem.eql(u8, cmd, "verify")) {
+        const url = it.next() orelse return error.InvalidArguments;
+        try verifyUrl(alloc, init.io, url);
+        return;
+    }
+
+    err(init.io, "Unknown command. Run `github-release help`.\n");
+    return error.InvalidArguments;
+}
+
+fn usage(io: std.Io) void {
+    out(io,
+        \\github-release — GitHub repository and release asset manager
+        \\
+        \\Authentication:
+        \\  export GITHUB_TOKEN='YOUR_TOKEN'
+        \\  github-release auth
+        \\
+        \\Repositories:
+        \\  github-release repo create NAME [--private]
+        \\
+        \\Releases:
+        \\  github-release release create OWNER/REPO TAG FILE [--name TITLE]
+        \\  github-release release list OWNER/REPO
+        \\  github-release release delete OWNER/REPO TAG
+        \\  github-release verify URL
+        \\  github-release providers
+        \\
+        \\Requires Termux curl. Public repositories are the default.
+        \\
+    );
+}
+
+fn out(io: std.Io, s: []const u8) void {
+    std.Io.File.stdout().writeStreamingAll(io, s) catch {};
+}
+
+fn err(io: std.Io, s: []const u8) void {
+    std.Io.File.stderr().writeStreamingAll(io, s) catch {};
+}
+
+fn run(alloc: Allocator, io: std.Io, argv: []const []const u8) ![]u8 {
+    const result = try std.process.run(alloc, io, .{
+        .argv = argv,
+        .stdout_limit = .limited(16 * 1024 * 1024),
+        .stderr_limit = .limited(4 * 1024 * 1024),
+    });
+    defer alloc.free(result.stderr);
+    if (!result.term.success()) {
+        if (result.stdout.len != 0) err(io, result.stdout);
+        if (result.stderr.len != 0) err(io, result.stderr);
+        alloc.free(result.stdout);
+        return error.CommandFailed;
+    }
+    return result.stdout;
+}
+
+fn curlBase(alloc: Allocator, token: []const u8, method: []const u8, url: []const u8) ![][]const u8 {
+    const argv = try alloc.alloc([]const u8, 16);
+    argv[0] = "curl";
+    argv[1] = "-sS";
+    argv[2] = "--fail-with-body";
+    argv[3] = "--connect-timeout";
+    argv[4] = "20";
+    argv[5] = "--max-time";
+    argv[6] = "180";
+    argv[7] = "-X";
+    argv[8] = method;
+    argv[9] = "-H";
+    argv[10] = try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{token});
+    argv[11] = "-H";
+    argv[12] = "Accept: application/vnd.github+json";
+    argv[13] = "-H";
+    argv[14] = "X-GitHub-Api-Version: 2022-11-28";
+    argv[15] = url;
+    return argv;
+}
+
+
+fn loadToken(
+    alloc: Allocator,
+    io: std.Io,
+    env_token: ?[]const u8,
+    home: ?[]const u8,
+) ![]u8 {
+    if (env_token) |value| {
+        if (value.len != 0) return alloc.dupe(u8, value);
+    }
+
+    const h = home orelse return error.MissingToken;
+    const path = try std.fmt.allocPrint(
+        alloc,
+        "{s}/.config/github-release/.env",
+        .{h},
+    );
+    const contents = try run(alloc, io, &.{ "cat", path });
+    defer alloc.free(contents);
+
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "GITHUB_TOKEN=")) {
+            const value = std.mem.trim(
+                u8,
+                trimmed["GITHUB_TOKEN=".len..],
+                " \t\r\"'",
+            );
+            if (value.len != 0) return alloc.dupe(u8, value);
+        }
+    }
+    return error.MissingToken;
+}
+
+fn authenticate(alloc: Allocator, io: std.Io, token: []const u8) !void {
+    const argv = try curlBase(alloc, token, "GET", "https://api.github.com/user");
+    const body = try run(alloc, io, argv);
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(Value, alloc, body, .{});
+    defer parsed.deinit();
+    const login = parsed.value.object.get("login") orelse return error.InvalidGitHubResponse;
+    if (login != .string) return error.InvalidGitHubResponse;
+    const msg = try std.fmt.allocPrint(alloc, "Authenticated as {s}\n", .{login.string});
+    out(io, msg);
+}
+
+fn createRepo(alloc: Allocator, io: std.Io, token: []const u8, name: []const u8, private: bool) !void {
+    const url = "https://api.github.com/user/repos";
+    const argv0 = try curlBase(alloc, token, "POST", url);
+    const payload = try std.fmt.allocPrint(alloc, "{{\"name\":\"{s}\",\"private\":{s},\"auto_init\":true}}", .{
+        name, if (private) "true" else "false",
+    });
+    const argv = try appendArgs(alloc, argv0, &.{ "-H", "Content-Type: application/json", "--data-binary", payload });
+    const body = try run(alloc, io, argv);
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(Value, alloc, body, .{});
+    defer parsed.deinit();
+    const html = parsed.value.object.get("html_url") orelse return error.InvalidGitHubResponse;
+    if (html != .string) return error.InvalidGitHubResponse;
+    const msg = try std.fmt.allocPrint(alloc, "Repository created: {s}\n", .{html.string});
+    out(io, msg);
+}
+
+fn createRelease(alloc: Allocator, io: std.Io, token: []const u8, repo: []const u8, tag: []const u8, title: []const u8, file: []const u8) !void {
+    const payload = try std.fmt.allocPrint(alloc, "{{\"tag_name\":\"{s}\",\"name\":\"{s}\",\"draft\":false,\"prerelease\":false}}", .{ tag, title });
+    const api_url = try std.fmt.allocPrint(alloc, "https://api.github.com/repos/{s}/releases", .{repo});
+    const base = try curlBase(alloc, token, "POST", api_url);
+    const post = try appendArgs(alloc, base, &.{ "-H", "Content-Type: application/json", "--data-binary", payload });
+    const body = try run(alloc, io, post);
+    defer alloc.free(body);
+
+    const parsed = try std.json.parseFromSlice(Value, alloc, body, .{});
+    defer parsed.deinit();
+    const idv = parsed.value.object.get("id") orelse return error.InvalidGitHubResponse;
+    const id: i64 = switch (idv) {
+        .integer => |v| v,
+        else => return error.InvalidGitHubResponse,
+    };
+    const upload_url = try std.fmt.allocPrint(alloc, "https://uploads.github.com/repos/{s}/releases/{d}/assets?name={s}", .{
+        repo, id, try urlEncode(alloc, std.fs.path.basename(file)),
+    });
+    const upload_base = try curlBase(alloc, token, "POST", upload_url);
+    const upload_args = try appendArgs(alloc, upload_base, &.{
+        "-H", "Content-Type: application/octet-stream", "--data-binary",
+        try std.fmt.allocPrint(alloc, "@{s}", .{file}),
+    });
+    const uploaded = try run(alloc, io, upload_args);
+    defer alloc.free(uploaded);
+
+    const asset = try std.json.parseFromSlice(Value, alloc, uploaded, .{});
+    defer asset.deinit();
+    const urlv = asset.value.object.get("browser_download_url") orelse return error.InvalidGitHubResponse;
+    if (urlv != .string) return error.InvalidGitHubResponse;
+    const msg = try std.fmt.allocPrint(alloc, "Uploaded: {s}\n", .{urlv.string});
+    out(io, msg);
+    copyClipboard(alloc, io, urlv.string) catch {};
+}
+
+fn listReleases(alloc: Allocator, io: std.Io, token: []const u8, repo: []const u8) !void {
+    const url = try std.fmt.allocPrint(alloc, "https://api.github.com/repos/{s}/releases", .{repo});
+    const argv = try curlBase(alloc, token, "GET", url);
+    const body = try run(alloc, io, argv);
+    defer alloc.free(body);
+    out(io, body);
+    out(io, "\n");
+}
+
+fn deleteRelease(alloc: Allocator, io: std.Io, token: []const u8, repo: []const u8, tag: []const u8) !void {
+    const url = try std.fmt.allocPrint(alloc, "https://api.github.com/repos/{s}/releases/tags/{s}", .{ repo, tag });
+    const get = try curlBase(alloc, token, "GET", url);
+    const body = try run(alloc, io, get);
+    defer alloc.free(body);
+    const parsed = try std.json.parseFromSlice(Value, alloc, body, .{});
+    defer parsed.deinit();
+    const idv = parsed.value.object.get("id") orelse return error.InvalidGitHubResponse;
+    const id: i64 = switch (idv) {
+        .integer => |v| v,
+        else => return error.InvalidGitHubResponse,
+    };
+    const del_url = try std.fmt.allocPrint(alloc, "https://api.github.com/repos/{s}/releases/{d}", .{ repo, id });
+    const del = try curlBase(alloc, token, "DELETE", del_url);
+    _ = try run(alloc, io, del);
+    out(io, "Release deleted.\n");
+}
+
+fn verifyUrl(alloc: Allocator, io: std.Io, url: []const u8) !void {
+    const argv = [_][]const u8{ "curl", "-fILsS", "--connect-timeout", "20", "--max-time", "60", url };
+    const body = try run(alloc, io, &argv);
+    defer alloc.free(body);
+    out(io, body);
+}
+
+fn copyClipboard(alloc: Allocator, io: std.Io, value: []const u8) !void {
+    const argv = [_][]const u8{ "termux-clipboard-set", value };
+    const result = try std.process.run(alloc, io, .{ .argv = &argv });
+    defer alloc.free(result.stdout);
+    defer alloc.free(result.stderr);
+}
+
+fn appendArgs(alloc: Allocator, first: []const []const u8, rest: []const []const u8) ![][]const u8 {
+    const all = try alloc.alloc([]const u8, first.len + rest.len);
+    @memcpy(all[0..first.len], first);
+    @memcpy(all[first.len..], rest);
+    return all;
+}
+
+fn urlEncode(alloc: Allocator, input: []const u8) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (input) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~')
+        {
+            try list.append(alloc, c);
+        } else {
+            try list.appendSlice(alloc, try std.fmt.allocPrint(alloc, "%{X:0>2}", .{c}));
+        }
+    }
+    return list.toOwnedSlice(alloc);
+}
