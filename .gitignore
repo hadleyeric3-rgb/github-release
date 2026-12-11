@@ -8,3 +8,5 @@ zig-cache/
 *.log
 *.pem
 *.key
+.env*
+.envrc
